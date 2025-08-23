@@ -1,0 +1,210 @@
+# Kubernetes Gateway API resources for Onyx deployment
+# Using the official Kubernetes Gateway API from https://gateway-api.sigs.k8s.io/
+# This is the next generation of Kubernetes Ingress, Load Balancing, and Service Mesh APIs
+
+# Using GCP-provided GatewayClass instead of creating custom one
+# GCP provides pre-built GatewayClasses: gke-l7-global-external-managed, gke-l7-regional-external-managed, gke-l7-rilb
+# We'll use the global external managed load balancer for public internet traffic
+
+# Create totecommon-loadbalancer-prod namespace for infrastructure segregation
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: totecommon-loadbalancer-prod
+  labels:
+    name: totecommon-loadbalancer-prod
+    purpose: infrastructure
+
+---
+# Note: Using allowedRoutes.namespaces.from: All in Gateway instead of ReferenceGrant
+# This simplifies cross-namespace access management
+
+---
+# Gateway defines the point of access for traffic
+# Creating in totecommon-loadbalancer-prod namespace for proper segregation - hybrid best practices
+apiVersion: gateway.networking.k8s.io/v1  
+kind: Gateway
+metadata:
+  name: totecommon-prod-shared-gateway
+  namespace: totecommon-loadbalancer-prod
+  annotations:
+    networking.gke.io/certmap: internal-trytote-com-cert-map-totecommon-gke-prod
+spec:
+  gatewayClassName: gke-l7-global-external-managed
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      hostname: "*.onyx.internal.trytote.com"  # Onyx subdomain under internal.trytote.com
+      allowedRoutes:
+        namespaces:
+          from: All  # Allow HTTPRoutes from all namespaces (simpler than ReferenceGrant)
+      tls:
+        mode: Terminate
+    - name: http
+      port: 80
+      protocol: HTTP
+      hostname: "*.onyx.internal.trytote.com"  # Onyx subdomain under internal.trytote.com
+      allowedRoutes:
+        namespaces:
+          from: All  # Allow HTTPRoutes from all namespaces
+
+---
+# HTTPRoute defines routing rules for HTTP traffic
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: onyx-api-route
+  namespace: onyx
+spec:
+  parentRefs:
+    - name: totecommon-prod-shared-gateway
+      namespace: totecommon-loadbalancer-prod  # Cross-namespace reference to Gateway
+  hostnames:
+    - "api.onyx.internal.trytote.com"  # API subdomain
+  rules:
+    # API endpoints
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/
+      backendRefs:
+        - name: onyx-api
+          port: 8080
+    # Health check endpoint
+    - matches:
+        - path:
+            type: Exact
+            value: /health
+      backendRefs:
+        - name: onyx-api
+          port: 8080
+    # WebSocket endpoints
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /ws/
+      backendRefs:
+        - name: onyx-api
+          port: 8080
+    # Redirect HTTP to HTTPS
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+      
+---
+# HTTPRoute for web server traffic
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: onyx-web-route
+  namespace: onyx
+spec:
+  parentRefs:
+    - name: totecommon-prod-shared-gateway
+      namespace: totecommon-loadbalancer-prod  # Cross-namespace reference to Gateway
+  hostnames:
+    - "onyx.internal.trytote.com"  # Web subdomain
+  rules:
+    # Web server root and assets
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: onyx-webserver
+          port: 3000
+    # Redirect HTTP to HTTPS
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+
+---
+# Note: Using existing certificate map instead of ManagedCertificate:
+# internal-trytote-com-cert-map-totecommon-gke-prod
+# This cert map already covers *.internal.trytote.com domains
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-deployment-commands
+  namespace: onyx
+data:
+  setup-commands.sh: |
+    #!/bin/bash
+    # Kubernetes Gateway API setup commands
+    # Using Gateway API from https://gateway-api.sigs.k8s.io/
+    
+    # Set your variables
+    PROJECT_ID="${PROJECT_ID:-your-project-id}"
+    API_DOMAIN="${API_DOMAIN:-api.onyx.internal.trytote.com}"
+    WEB_DOMAIN="${WEB_DOMAIN:-onyx.internal.trytote.com}"
+    NAMESPACE="${NAMESPACE:-onyx}"
+    
+    echo "Setting up Kubernetes Gateway API for project: $PROJECT_ID"
+    echo "Using Gateway API from https://gateway-api.sigs.k8s.io/"
+    
+    # Install Gateway API CRDs (if not already installed)
+    echo "Installing Gateway API CRDs..."
+    kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.0.0/standard-install.yaml || echo "Gateway API CRDs may already be installed"
+    
+    # Update domains in Gateway and HTTPRoute resources
+    echo "Updating domain configurations..."
+    
+    # Update Gateway resource with actual domains (Gateway is in totecommon-loadbalancer-prod namespace)
+    kubectl patch gateway totecommon-prod-shared-gateway -n totecommon-loadbalancer-prod --type='json' -p='[
+      {"op": "replace", "path": "/spec/listeners/0/hostname", "value": "*.'$(echo $API_DOMAIN | cut -d. -f2-)'"},
+      {"op": "replace", "path": "/spec/listeners/1/hostname", "value": "*.'$(echo $API_DOMAIN | cut -d. -f2-)'"} 
+    ]'
+    
+    # Update HTTPRoute resources with actual domains
+    kubectl patch httproute onyx-api-route -n "$NAMESPACE" --type='json' -p='[
+      {"op": "replace", "path": "/spec/hostnames/0", "value": "'$API_DOMAIN'"}
+    ]'
+    
+    kubectl patch httproute onyx-web-route -n "$NAMESPACE" --type='json' -p='[
+      {"op": "replace", "path": "/spec/hostnames/0", "value": "'$WEB_DOMAIN'"}
+    ]'
+    
+    # Using existing cert map: internal-trytote-com-cert-map-totecommon-gke-prod
+    # No need to create or patch ManagedCertificate - cert map already covers *.internal.trytote.com
+    
+    echo "Waiting for Gateway to be ready..."
+    kubectl wait --for=condition=Programmed gateway/totecommon-prod-shared-gateway -n totecommon-loadbalancer-prod --timeout=300s
+    
+    echo "=== GATEWAY API SETUP COMPLETE ==="
+    echo ""
+    echo "Gateway Status:"
+    kubectl get gateway totecommon-prod-shared-gateway -n totecommon-loadbalancer-prod -o wide
+    echo ""
+    echo "HTTPRoute Status:"
+    kubectl get httproute -n "$NAMESPACE" -o wide
+    echo ""
+    echo "Certificate Map Status:"
+    echo "Using existing cert map: internal-trytote-com-cert-map-totecommon-gke-prod"
+    echo ""
+    echo "Gateway External IP:"
+    kubectl get gateway totecommon-prod-shared-gateway -n totecommon-loadbalancer-prod -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || echo "Not available yet - check 'kubectl get gateway totecommon-prod-shared-gateway -n totecommon-loadbalancer-prod'"
+    echo ""
+    echo "DNS Records needed (point to Gateway External IP):"
+    echo "A $API_DOMAIN -> [GATEWAY_EXTERNAL_IP]"
+    echo "A $WEB_DOMAIN -> [GATEWAY_EXTERNAL_IP]"
+    echo ""
+    echo "Check certificate map status with:"
+    echo "gcloud compute ssl-certificates list --filter=\"name:internal-trytote-com-cert-map-totecommon-gke-prod\""
+    echo ""
+    echo "Check Gateway status with:"
+    echo "kubectl describe gateway totecommon-prod-shared-gateway -n totecommon-loadbalancer-prod"

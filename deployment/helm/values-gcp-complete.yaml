@@ -1,0 +1,469 @@
+# Complete GKE Autopilot deployment values for Onyx using Kubernetes Gateway API
+# Uses Gateway API from https://gateway-api.sigs.k8s.io/
+# Single file deployment with persistent storage and Gateway API
+# Usage: helm install onyx ./charts/onyx -f values-gcp-complete.yaml
+
+global:
+  version: "latest"
+  pullPolicy: "IfNotPresent"
+
+# ===============================================
+# GCP PROJECT CONFIGURATION
+# ===============================================
+
+gcp:
+  projectId: "YOUR_PROJECT_ID"          # Replace with your GCP project ID
+  region: "us-central1"                 # Replace with your preferred region
+  
+# Domain configuration
+domains:
+  api: "api.onyx.internal.trytote.com"        # Onyx API domain
+  webserver: "onyx.internal.trytote.com"      # Onyx web domain
+
+# ===============================================
+# STORAGE CONFIGURATION FOR GKE AUTOPILOT
+# ===============================================
+
+persistent:
+  storageClassName: "standard-rwo"      # GKE Autopilot default storage class
+
+# ===============================================
+# POSTGRESQL: PERSISTENT DATABASE
+# ===============================================
+
+postgresql:
+  enabled: true
+  primary:
+    persistence:
+      enabled: true
+      storageClass: "standard-rwo"
+      size: 50Gi                        # Adjust size as needed
+      accessModes:
+        - ReadWriteOnce
+    shmVolume:
+      enabled: true
+      sizeLimit: 4Gi
+    resources:
+      requests:
+        cpu: 1000m
+        memory: 4Gi
+      limits:
+        cpu: 4000m
+        memory: 16Gi
+    podAnnotations:
+      backup.kubernetes.io/data-protection: "enabled"
+      cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    postgresql:
+      configuration: |
+        # Optimized for production persistent storage
+        shared_buffers = '1GB'
+        effective_cache_size = '4GB'
+        maintenance_work_mem = '256MB'
+        checkpoint_completion_target = 0.7
+        wal_buffers = '16MB'
+        default_statistics_target = 100
+        random_page_cost = 1.1
+        effective_io_concurrency = 200
+        # Ensure WAL archiving for durability
+        wal_level = replica
+        max_wal_senders = 5
+        wal_keep_segments = 64
+  auth:
+    existingSecret: onyx-secrets
+    secretKeys:
+      adminPasswordKey: postgres_password
+
+# ===============================================
+# REDIS: PERSISTENT CACHE
+# ===============================================
+
+redis:
+  enabled: true
+  architecture: standalone
+  master:
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: 2000m
+        memory: 4Gi
+    persistence:
+      enabled: true
+      storageClass: "standard-rwo"
+      size: 20Gi
+      accessModes:
+        - ReadWriteOnce
+    podAnnotations:
+      backup.kubernetes.io/data-protection: "enabled"
+      cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  commonConfiguration: |-
+    # Enable both RDB and AOF persistence for maximum durability
+    save 60 1000
+    save 300 100
+    save 900 1
+    appendonly yes
+    appendfsync everysec
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+    maxmemory-policy allkeys-lru
+  auth:
+    enabled: true
+    existingSecret: onyx-secrets
+    existingSecretPasswordKey: redis_password
+
+# ===============================================
+# VESPA: PERSISTENT SEARCH ENGINE
+# ===============================================
+
+vespa:
+  volumeClaimTemplates:
+    - metadata:
+        name: vespa-storage
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 50Gi
+        storageClassName: "standard-rwo"
+  enabled: true
+  persistence:
+    enabled: true
+    storageClass: "standard-rwo"
+    size: 50Gi
+  resources:
+    requests:
+      cpu: 2000m
+      memory: 4000Mi
+    limits:
+      cpu: 4000m
+      memory: 16000Mi
+  env:
+    - name: VESPA_CONFIGSERVER_JVMARGS
+      value: "-Xms2g -Xmx4g"
+  podAnnotations:
+    backup.kubernetes.io/data-protection: "enabled"
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+
+# ===============================================
+# MINIO: SELF-HOSTED OBJECT STORAGE (NO AWS NEEDED)
+# ===============================================
+# MinIO is open source S3-compatible storage running in YOUR cluster
+# The "s3_aws_*" naming is just for API compatibility - no AWS account required!
+
+minio:
+  enabled: true
+  auth:
+    existingSecret: onyx-secrets
+    rootUserSecretKey: s3_aws_access_key_id      # MinIO admin username (s3-compatible naming)
+    rootPasswordSecretKey: s3_aws_secret_access_key  # MinIO admin password (s3-compatible naming)
+  defaultBuckets: "onyx-file-store-bucket"
+  persistence:
+    enabled: true
+    storageClass: "standard-rwo"
+    size: 200Gi
+    accessMode: ReadWriteOnce
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 2Gi
+    limits:
+      cpu: 4000m
+      memory: 8Gi
+  podAnnotations:
+    backup.kubernetes.io/data-protection: "enabled"
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  service:
+    type: ClusterIP
+    ports:
+      api: 9000
+      console: 9001
+  consoleService:
+    enabled: true
+    type: ClusterIP
+
+# ===============================================
+# DISABLE NGINX (USING API GATEWAY)
+# ===============================================
+
+nginx:
+  enabled: false
+
+# ===============================================
+# DISABLE BUILT-IN INGRESS (USING API GATEWAY)
+# ===============================================
+
+ingress:
+  enabled: false
+
+# ===============================================
+# SERVICES: CLUSTERIP FOR API GATEWAY
+# ===============================================
+
+api:
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    servicePort: 8080
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 2Gi
+    limits:
+      cpu: 4000m
+      memory: 8Gi
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 3
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 2000
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop:
+        - ALL
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+
+webserver:
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    servicePort: 3000
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 2
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 2000
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop:
+        - ALL
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+
+# ===============================================
+# MODEL SERVERS: PERSISTENT MODEL CACHING
+# ===============================================
+
+inference_model_server:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 4Gi
+    limits:
+      cpu: 4000m
+      memory: 16Gi
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  volumes:
+    - name: model-cache
+      persistentVolumeClaim:
+        claimName: inference-model-cache
+  volumeMounts:
+    - name: model-cache
+      mountPath: /app/.cache/huggingface/
+  persistentVolumeClaim:
+    - metadata:
+        name: inference-model-cache
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: "standard-rwo"
+        resources:
+          requests:
+            storage: 20Gi
+
+indexing_model_server:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 4Gi
+    limits:
+      cpu: 4000m
+      memory: 16Gi
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  volumes:
+    - name: indexing-model-cache
+      persistentVolumeClaim:
+        claimName: indexing-model-cache
+  volumeMounts:
+    - name: indexing-model-cache
+      mountPath: /app/.cache/huggingface/
+  persistentVolumeClaim:
+    - metadata:
+        name: indexing-model-cache
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: "standard-rwo"
+        resources:
+          requests:
+            storage: 20Gi
+
+# ===============================================
+# BACKGROUND WORKERS: OPTIMIZED FOR PERSISTENT WORKLOADS
+# ===============================================
+
+celery_worker_docfetching:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 3
+    targetCPUUtilizationPercentage: 70
+
+celery_worker_docprocessing:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 2Gi
+    limits:
+      cpu: 4000m
+      memory: 8Gi
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 2
+    targetCPUUtilizationPercentage: 70
+
+celery_worker_light:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+
+# ===============================================
+# SECRETS CONFIGURATION
+# ===============================================
+
+auth:
+  existingSecret: onyx-secrets
+  secrets:
+    postgres_password: "your-postgres-password"     # Change this
+    redis_password: "your-redis-password"           # Change this
+    # MinIO admin credentials (NO AWS account needed - MinIO is self-hosted)
+    s3_aws_access_key_id: "onyx-minio-admin"        # MinIO admin username (API compatibility naming)
+    s3_aws_secret_access_key: "CHANGE_THIS_SECURE_PASSWORD_123"  # MinIO admin password (API compatibility naming)
+    # Add other required secrets based on your configuration
+
+# ===============================================
+# APPLICATION CONFIGURATION
+# ===============================================
+
+configMap:
+  # Database configuration
+  POSTGRES_HOST: "onyx-postgresql"
+  POSTGRES_DB: "onyx" 
+  POSTGRES_USER: "postgres"
+  POSTGRES_PORT: "5432"
+  
+  # Redis configuration
+  REDIS_HOST: "onyx-redis-master"
+  REDIS_PORT: "6379"
+  
+  # MinIO configuration
+  S3_ENDPOINT_URL: "http://onyx-minio:9000"
+  S3_FILE_STORE_BUCKET_NAME: "onyx-file-store-bucket"
+  
+  # Vespa configuration
+  VESPA_HOST: "onyx-vespa"
+  VESPA_PORT: "8080"
+  
+  # Performance settings optimized for persistent workloads
+  MAX_CHUNKS_FED_TO_CHAT: "10"           # Increased for persistent setup
+  QA_TIMEOUT: "60"                       # Longer timeout for persistent queries
+  VESPA_SEARCHER_THREADS: "4"            # More threads for persistent indices
+  EMBEDDING_BATCH_SIZE: "32"             # Larger batches for persistent caching
+  
+  # Logging
+  LOG_LEVEL: "info"
+  DISABLE_TELEMETRY: "false"             # Enable for production monitoring
+  
+  # Optional: Disable auth for easier setup (enable for production)
+  # AUTH_TYPE: "disabled"  # ← COMMENTED: Authentication ENABLED for security
+
+# ===============================================
+# KUBERNETES GATEWAY API CONFIGURATION
+# ===============================================
+
+# Gateway API configuration (from https://gateway-api.sigs.k8s.io/)
+# Note: Gateway and Certificate Map are created in 'totecommon-loadbalancer-prod' namespace for proper segregation
+gatewayAPI:
+  enabled: true
+  
+  # Gateway configuration (deployed in totecommon-loadbalancer-prod namespace)
+  gateway:
+    name: "totecommon-prod-shared-gateway"
+    className: "gke-l7-global-external-managed"
+    
+  # Certificate configuration - using existing cert map
+  certificate:
+    # Using existing cert map: internal-trytote-com-cert-map-totecommon-gke-prod
+    # This cert map already covers *.internal.trytote.com domains
+    existing: true
+    certMapName: "internal-trytote-com-cert-map-totecommon-gke-prod"
+    
+  # HTTPRoute configuration
+  httpRoutes:
+    api:
+      name: "onyx-api-route"
+    web:
+      name: "onyx-web-route"
+
+# ===============================================
+# MONITORING AND OBSERVABILITY
+# ===============================================
+
+monitoring:
+  enabled: true
+  
+# Prometheus monitoring (optional)
+prometheus:
+  enabled: false                        # Set to true if you want Prometheus metrics
+  
+# Grafana dashboards (optional)  
+grafana:
+  enabled: false                        # Set to true if you want Grafana dashboards
